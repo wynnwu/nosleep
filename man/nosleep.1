@@ -1,4 +1,4 @@
-.TH NOSLEEP 1 "August 2026" "nosleep 1.3.4" "User Commands"
+.TH NOSLEEP 1 "November 2026" "nosleep 1.4.0" "User Commands"
 .SH NAME
 nosleep \- keep a Mac awake with the lid closed, with an optional auto-off timer
 .SH SYNOPSIS
@@ -117,10 +117,22 @@ audible with the lid shut. If the machine is muted or quieter than 65%, the
 output volume is briefly raised to 65% for the chime (which also unmutes),
 so it is heard even when muted or turned down, then the previous volume and
 mute state are restored; if it is already louder, it is left untouched. While
-the lid is open it is polled about every two seconds so the chime is prompt;
-once closed, polling drops back to the roughly 30-second cadence, so
-reopening and re-closing within that window may not chime. Desktops (no lid)
+the lid is open it is polled about every two seconds so the chime is prompt.
+That fast polling continues for the first minute after a close, so a quick
+open to check something and close again still chimes; after that, polling
+drops back to the roughly 30-second cadence, and a very brief reopen within
+that window may not chime. Desktops (no lid)
 are unaffected.
+.PP
+Each time no-sleep turns on, a line under the banner shows the chime
+setting: a bell with the sound name when it is on, or a muted bell and how
+to re-enable it when it is off. The setting is read when no-sleep turns on,
+so a change made with
+.B nosleep sound
+reaches an already-running session only after
+.B nosleep off
+and
+.BR "nosleep on" .
 .SH HOW IT WORKS
 State changes call
 .BR "sudo pmset -a disablesleep" ,

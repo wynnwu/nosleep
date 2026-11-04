@@ -96,7 +96,16 @@ nosleep sound off      # silence it
 nosleep sound on       # back to the default (Submarine)
 ```
 
-On by default. It's laptop-only (it needs a lid), the sound plays through your speakers even with the lid shut, and it lands within about 2 seconds of closing. If the machine is muted or quieter than 65%, the output volume is briefly raised to 65% for the chime so it's audible, then restored to its previous level and mute state; if it's already louder, it's left untouched. Reopening and re-closing in quick succession may skip the chime.
+On by default. It's laptop-only (it needs a lid), the sound plays through your speakers even with the lid shut, and it lands within about 2 seconds of closing. If the machine is muted or quieter than 65%, the output volume is briefly raised to 65% for the chime so it's audible, then restored to its previous level and mute state; if it's already louder, it's left untouched. Opening the lid for a quick look and closing it again chimes again, as long as it's within a minute of the last close; after that, a very brief open-and-close (under ~30 seconds) may go unnoticed.
+
+Each time nosleep turns on, the banner tells you which way the chime is set:
+
+```
+   🔔 Lid-close sound ON (Submarine).
+   🔕 Lid-close sound OFF. Turn on: nosleep sound on
+```
+
+The setting is read when nosleep turns on, so after changing it with `nosleep sound`, run `nosleep off && nosleep on` for an already-running session to pick it up.
 
 ## Clean mode
 
@@ -132,7 +141,7 @@ Running inside tmux can also break this (the tmux server, not your terminal, get
 
 ## How it works
 
-State changes run `sudo pmset -a disablesleep`, so you'll be asked for your password (normal sudo caching applies). Whenever sleep is disabled, a detached **root** background process is launched right then; it polls roughly every 30 seconds and runs `pmset -a disablesleep 0` as soon as the timer's deadline passes *or* the battery falls below 15%, whichever comes first. Because it's already root, it needs no password later, and it survives closing the terminal. Cost while waiting: ~1-2 MB RAM, near-zero CPU. When the lid-close chime is on, that same process also watches the lid, every ~2 seconds while it's open and every ~30 seconds once it's shut, and plays the sound into your user session when it closes.
+State changes run `sudo pmset -a disablesleep`, so you'll be asked for your password (normal sudo caching applies). Whenever sleep is disabled, a detached **root** background process is launched right then; it polls roughly every 30 seconds and runs `pmset -a disablesleep 0` as soon as the timer's deadline passes *or* the battery falls below 15%, whichever comes first. Because it's already root, it needs no password later, and it survives closing the terminal. Cost while waiting: ~1-2 MB RAM, near-zero CPU. When the lid-close chime is on, that same process also watches the lid, every ~2 seconds while it's open and for the first minute after it's shut, then every ~30 seconds, and plays the sound into your user session when it closes.
 
 ## ⚠️ Warnings
 
