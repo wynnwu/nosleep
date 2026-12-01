@@ -41,6 +41,7 @@ Notice Amphetamine tracks the **macOS default** almost exactly: it wins the top-
 | **Interface** | CLI (one command, scriptable) | menu-bar GUI |
 | **Auto-off timer** | ✅ self-disarming, never stacks | ✅ session-based |
 | **Low-battery cutoff** | ✅ 15%, always on | ⚙️ optional via triggers |
+| **Heat cutoff** | ✅ on macOS heat warning, always on | ❌ |
 | **Quit apps before a long run** | ✅ `clean` mode (whitelist survives) | ❌ |
 | **Distribution** | free, open source (Homebrew / curl) | free, Mac App Store (closed source) |
 
@@ -69,7 +70,7 @@ Or clone and run `./install.sh`. Installs a single bash script plus a man page; 
 | `nosleep` | Toggle on/off |
 | `nosleep on` | Stay awake until manually turned off 🔴 |
 | `nosleep 30m` | Stay awake 30 minutes, then auto-restore 🟡 (also `45s`, `2h`) |
-| `nosleep off` | Back to normal sleep 🟢 |
+| `nosleep off` | Back to normal sleep 🟢 (no password while the background watcher is running) |
 | `nosleep status` | Current state + time remaining |
 | `nosleep clean` | Quit all Dock apps except your whitelist, then stay awake 🧹 |
 | `nosleep 1h clean` | Same, and restore normal sleep after 1 hour |
@@ -80,9 +81,10 @@ Or clone and run `./install.sh`. Installs a single bash script plus a man page; 
 
 A new duration **replaces** any pending timer; timers never stack. `nosleep 1h` followed by `nosleep 30m` means off in 30 minutes from the second call.
 
-Two safety defaults are always on:
+Three safety defaults are always on:
 
 - **Low-battery cutoff.** On a laptop, sleep is restored automatically if the battery drops below **15%**, whether or not a timer is set, so an unattended lid-closed Mac can't run itself flat. Trying to turn on when you're *already* below 15% is refused outright (`Battery <15%. nosleep not enabled.`) rather than switching on for a moment and dropping straight back off; reissue the same command with `insist` to override and run with the cutoff disabled.
+- **Heat cutoff.** On a laptop, sleep is restored automatically when macOS itself reports the Mac is running hot: its thermal pressure level reaches *heavy* and stays there for a minute, or goes beyond heavy at any point. This is the OS's own heat warning (the signal behind `ProcessInfo.thermalState`), not a temperature guess, so ordinary heavy work doesn't trip it; five minutes of every core flat out on a 2019 i9 MacBook Pro stayed *nominal*. If the Mac is already hot when you turn nosleep on, it refuses (`Mac is running hot. nosleep not enabled.`). `insist` does **not** override this one. Afterwards, `nosleep status` says why sleep came back (`Restored at 14:05: Mac ran hot.`).
 - **Long-run confirmation.** Asking for **more than 1 hour** (`nosleep 90m`, `nosleep 8h`, `nosleep 2h clean`) prompts *"Keep the computer awake for … while the lid is closed?"* before doing anything. Answer `y` to proceed. (Skipped when nosleep isn't run interactively.)
 
 ## Lid-close chime 🔔
@@ -141,11 +143,11 @@ Running inside tmux can also break this (the tmux server, not your terminal, get
 
 ## How it works
 
-State changes run `sudo pmset -a disablesleep`, so you'll be asked for your password (normal sudo caching applies). Whenever sleep is disabled, a detached **root** background process is launched right then; it polls roughly every 30 seconds and runs `pmset -a disablesleep 0` as soon as the timer's deadline passes *or* the battery falls below 15%, whichever comes first. Because it's already root, it needs no password later, and it survives closing the terminal. Cost while waiting: ~1-2 MB RAM, near-zero CPU. When the lid-close chime is on, that same process also watches the lid, every ~2 seconds while it's open and for the first minute after it's shut, then every ~30 seconds, and plays the sound into your user session when it closes.
+State changes run `sudo pmset -a disablesleep`, so you'll be asked for your password (normal sudo caching applies). Whenever sleep is disabled, a detached **root** background process is launched right then; it polls roughly every 30 seconds and runs `pmset -a disablesleep 0` as soon as the timer's deadline passes, the battery falls below 15%, *or* (on a laptop) macOS reports heavy thermal pressure for a minute, whichever comes first. It reads that level with `notifyutil -g com.apple.system.thermalpressurelevel`. Because it's already root, it needs no password later, and it survives closing the terminal. That's also why `nosleep off` usually doesn't ask for your password, even hours later: it leaves a request (`/tmp/nosleep-off-request`) that the watcher picks up within ~2 seconds, restoring sleep and exiting. The request can only ever restore sleep, so it's safe to leave unprivileged. With no watcher running (a desktop with no timer, or after a reboot), `off` falls back to `sudo`. Cost while waiting: ~1-2 MB RAM, near-zero CPU. When the lid-close chime is on, that same process also watches the lid, every ~2 seconds while it's open and for the first minute after it's shut, then every ~30 seconds, and plays the sound into your user session when it closes.
 
 ## ⚠️ Warnings
 
-- While on, your Mac stays fully awake with the lid closed **even on battery**. The 15% cutoff keeps it from draining flat, but it can still run hot, so don't bag it. `nosleep insist` turns that cutoff **off** for the session, so only insist when the Mac is attended or on AC.
+- While on, your Mac stays fully awake with the lid closed **even on battery**. The 15% cutoff keeps it from draining flat and the heat cutoff lets it sleep once macOS says it's too hot, but it can still get warm before that, so don't bag it. `nosleep insist` turns that cutoff **off** for the session, so only insist when the Mac is attended or on AC.
 - `disablesleep` **persists across reboots**; the auto-off timer does not. If you reboot mid-timer, run `nosleep off` (or check `nosleep status`).
 - macOS only. Requires an admin account (sudo).
 

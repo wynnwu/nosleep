@@ -39,3 +39,36 @@ jobs:
             echo "clean+off should be rejected" >&2
             exit 1
           fi
+
+      - name: Heat cutoff (stubbed watcher, no sudo)
+        run: |
+          set -euo pipefail
+          T=$(mktemp -d); mkdir "$T/bin"
+          sed -e "s#/tmp/nosleep-timer.pid#$T/pid#; s#/tmp/nosleep-last-off#$T/reason#; s#/tmp/nosleep-off-request#$T/offreq#" \
+              -e 's/^POLL_INTERVAL=30/POLL_INTERVAL=1/; s/^HEAT_HOLD=60/HEAT_HOLD=2/' nosleep > "$T/ns"
+          chmod +x "$T/ns"
+          printf '#!/bin/bash\necho "com.apple.system.thermalpressurelevel $(cat %s/level)"\n' "$T" > "$T/bin/notifyutil"
+          printf '#!/bin/bash\ncase "$*" in\n"-g batt") echo "InternalBattery-0 80%%";;\n"-g") echo "SleepDisabled $(cat %s/sd)";;\n"-a disablesleep 0") echo 0 > %s/sd; echo off >> %s/pmlog;;\nesac\n' "$T" "$T" "$T" > "$T/bin/pmset"
+          printf '#!/bin/bash\necho "sudo $*" >> %s/sudolog; exit 1\n' "$T" > "$T/bin/sudo"
+          chmod +x "$T/bin/"*
+          export PATH="$T/bin:$PATH"
+          # Moderate pressure never trips it.
+          echo 1 > "$T/level"
+          "$T/ns" __watch 0 15 off 1 & w=$!; sleep 5
+          kill -0 "$w"; kill "$w"
+          [ ! -f "$T/pmlog" ]
+          # Heavy pressure, held, restores sleep and records why.
+          echo 2 > "$T/level"
+          "$T/ns" __watch 0 15 off 1
+          grep -q off "$T/pmlog"
+          grep -q '^heat ' "$T/reason"
+          # Enabling while hot is refused, even with insist.
+          if "$T/ns" on </dev/null; then echo "should refuse when hot" >&2; exit 1; fi
+          if "$T/ns" insist </dev/null; then echo "insist must not override heat" >&2; exit 1; fi
+          # off with a live watcher restores sleep without sudo.
+          echo 0 > "$T/level"; echo 1 > "$T/sd"; rm -f "$T/pmlog"
+          "$T/ns" __watch 0 15 off 1 & w=$!; echo "$w 0" > "$T/pid"; sleep 1
+          "$T/ns" off
+          [ "$(cat "$T/sd")" = 0 ]
+          if kill -0 "$w" 2>/dev/null; then echo "watcher should have exited" >&2; exit 1; fi
+          [ ! -f "$T/sudolog" ]

@@ -15,12 +15,18 @@
 # credentials are fresh), so no password is needed when it fires.
 set -euo pipefail
 
-VERSION="1.4.0"
+VERSION="1.5.0"
 PIDFILE="/tmp/nosleep-timer.pid"   # format: "<pid> <deadline-epoch>"
+REASONFILE="/tmp/nosleep-last-off" # format: "<heat|battery> <epoch>", why the watcher last restored sleep
+OFFREQ="/tmp/nosleep-off-request"  # created by an unprivileged `nosleep off`; the root watcher restores sleep
 CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/nosleep"
 WHITELIST_FILE="$CONFIG_DIR/whitelist"
 
 BATTERY_MIN=15          # auto-restore sleep if battery drops below this percent
+HEAT_LEVEL=2            # auto-restore sleep at this macOS thermal pressure level (2 = heavy)
+HEAT_HOLD=60            # ...once it has held that long (seconds); level 3+ restores at once
+OFF_CHECK=2             # seconds between the watcher's checks for an off request
+OFF_WAIT=10             # seconds `nosleep off` waits for the watcher before falling back to sudo
 POLL_INTERVAL=30        # seconds between battery/deadline checks in the watcher
 WARN_ABOVE=3600         # confirm before keeping awake longer than this (1h)
 LID_POLL=2              # seconds between lid checks while the lid is open (chime)
@@ -55,7 +61,8 @@ usage: nosleep [on|off|status|clean|whitelist|sound|insist|<N>s|<N>m|<N>h|help|v
   nosleep whitelist   manage which apps survive a clean (pulls from running apps)
 
 On a laptop, closing the lid while on plays a chime (see 'nosleep sound').
-Sleep is restored automatically if the battery drops below 15% (unless you insist).
+Sleep is restored automatically if the battery drops below 15% (unless you insist),
+or if macOS reports the Mac is running hot (heavy thermal pressure, laptops).
 Durations over 1 hour ask for confirmation first.
 EOF
 }
@@ -91,6 +98,7 @@ cancel_timer() {
     sudo kill "$(awk '{print $1}' "$PIDFILE")" 2>/dev/null || true
     sudo rm -f "$PIDFILE"
   fi
+  if [ -f "$REASONFILE" ]; then sudo rm -f "$REASONFILE"; fi
 }
 
 # True on machines with an internal battery (laptops); false on desktops.
@@ -110,6 +118,16 @@ battery_pct() {
   [[ "$o" =~ ([0-9]+)% ]] && printf '%s' "${BASH_REMATCH[1]}"
 }
 
+# macOS thermal pressure level as an integer (0 nominal, 1 moderate, 2 heavy,
+# 3 trapping, 4 sleeping; see libkern/OSThermalNotification.h), or empty when it
+# can't be read. This is the OS's own heat warning, the same signal behind
+# ProcessInfo.thermalState, and works on Intel and Apple silicon. Capture-then-
+# match for the same pipefail reason as battery_pct.
+thermal_level() {
+  local o; o=$(notifyutil -g com.apple.system.thermalpressurelevel 2>/dev/null) || true
+  [[ "$o" =~ thermalpressurelevel[[:space:]]+([0-9]+) ]] && printf '%s' "${BASH_REMATCH[1]}"
+}
+
 # Dim hints shown under the "No Sleep ON" banner (laptops only): the low-battery
 # cutoff (or an insist warning) and whether the lid-close chime is on or off.
 activation_note() {
@@ -121,6 +139,7 @@ activation_note() {
     printf '   %sWill restore sleep if battery drops below %d%%.%s\n' \
       "$DIM" "$BATTERY_MIN" "$RST"
   fi
+  printf '   %sWill restore sleep if the Mac runs hot.%s\n' "$DIM" "$RST"
   local snd; snd=$(load_sound)
   if [ "$snd" != off ]; then
     printf '   %s🔔 Lid-close sound ON (%s).%s\n' "$DIM" "$snd" "$RST"
@@ -150,6 +169,20 @@ battery_guard() {
   if [ "$b" -lt "$BATTERY_MIN" ]; then
     printf '%sBattery <%d%%. nosleep not enabled.%s\n' "$YEL" "$BATTERY_MIN" "$RST"
     printf "'%s' to turn on anyway.\n" "$(insist_suggestion)"
+    exit 1
+  fi
+}
+
+# Refuse to enable on a laptop that macOS already reports as running hot: the
+# watcher would only turn it straight back off. Unlike the battery guard, insist
+# does not override this; heat is the one thing nosleep never argues with.
+heat_guard() {
+  has_battery || return 0
+  local t; t=$(thermal_level) || return 0
+  [ -n "$t" ] || return 0
+  if [ "$t" -ge "$HEAT_LEVEL" ]; then
+    printf '%sMac is running hot. nosleep not enabled.%s\n' "$YEL" "$RST"
+    echo "Let it cool down, then try again."
     exit 1
   fi
 }
@@ -269,24 +302,40 @@ cmd_sound() {
   esac
 }
 
-# Root background watcher: restore sleep when the deadline passes (0 = never) or
-# the battery falls below batt_min (0 = never, when insisted). When a chime is
+# Root background watcher: restore sleep when the deadline passes (0 = never),
+# the battery falls below batt_min (0 = never, when insisted), or (heat = 1)
+# macOS thermal pressure stays at HEAT_LEVEL for HEAT_HOLD seconds or reaches
+# a higher level. A heat or battery stop is recorded in REASONFILE for status. When a chime is
 # set it also watches the lid and plays a sound on each open->closed transition.
 # It checks the lid every LID_POLL seconds while the lid is open and for the
 # first LID_FAST_AFTER_CLOSE seconds after a close, so a quick open-to-check-
 # and-close-again still re-arms the chime; after that it backs off to
-# POLL_INTERVAL. Re-executed as root via SELF __watch <deadline> <batt_min> <sound>.
+# POLL_INTERVAL. Re-executed as root via
+# SELF __watch <deadline> <batt_min> <sound> <heat>.
 run_watch() {
-  local deadline="${1:-0}" batt_min="${2:-$BATTERY_MIN}" snd="${3:-off}"
-  local now b nap rem last_batt=0 closed prev_closed=0 closed_at=0
+  local deadline="${1:-0}" batt_min="${2:-$BATTERY_MIN}" snd="${3:-off}" heat="${4:-0}"
+  local now b t nap rem last_batt=0 last_heat=0 hot_since=0 reason="" closed prev_closed=0 closed_at=0
   [ "$snd" != off ] && lid_closed && prev_closed=1
+  rm -f "$OFFREQ"
   while :; do
     now=$(date +%s)
     if [ "$deadline" != 0 ] && [ "$now" -ge "$deadline" ]; then break; fi
     if [ "$batt_min" != 0 ] && [ $(( now - last_batt )) -ge "$POLL_INTERVAL" ]; then
       b=$(battery_pct) || true
-      if [ -n "$b" ] && [ "$b" -lt "$batt_min" ]; then break; fi
+      if [ -n "$b" ] && [ "$b" -lt "$batt_min" ]; then reason=battery; break; fi
       last_batt=$now
+    fi
+    # Heat: an unreadable level counts as "unknown", never as hot.
+    if [ "$heat" = 1 ] && [ $(( now - last_heat )) -ge "$POLL_INTERVAL" ]; then
+      t=$(thermal_level) || true
+      if [ -n "$t" ] && [ "$t" -gt "$HEAT_LEVEL" ]; then reason=heat; break; fi
+      if [ -n "$t" ] && [ "$t" -ge "$HEAT_LEVEL" ]; then
+        [ "$hot_since" = 0 ] && hot_since=$now
+        if [ $(( now - hot_since )) -ge "$HEAT_HOLD" ]; then reason=heat; break; fi
+      else
+        hot_since=0
+      fi
+      last_heat=$now
     fi
     if [ "$snd" != off ]; then
       if lid_closed; then closed=1; else closed=0; fi
@@ -308,28 +357,42 @@ run_watch() {
       (( rem < nap )) && nap=$rem
       (( nap < 1 )) && nap=1
     fi
-    sleep "$nap"
+    # Nap in OFF_CHECK slices so an unprivileged `nosleep off` (which can only
+    # create OFFREQ) is honoured within a couple of seconds. The request can only
+    # ever restore sleep, so anyone being able to create it is harmless.
+    while (( nap > 0 )); do
+      if [ -e "$OFFREQ" ]; then reason=off; break 2; fi
+      if (( nap < OFF_CHECK )); then sleep "$nap"; nap=0; else sleep "$OFF_CHECK"; nap=$(( nap - OFF_CHECK )); fi
+    done
   done
   pmset -a disablesleep 0
+  if [ "$reason" = off ]; then
+    rm -f "$OFFREQ" "$REASONFILE"
+  elif [ -n "$reason" ]; then
+    echo "$reason $(date +%s)" > "$REASONFILE"
+  fi
   rm -f "$PIDFILE"
 }
 
 # Launch run_watch detached as root, recording "<pid> <deadline>" in PIDFILE.
 # Skipped only when nothing needs watching: no deadline, no battery cutoff to
-# enforce, and no chime. The chime is a laptop feature (needs a lid), so it's
-# gated on has_battery to keep desktops watcher-free.
+# enforce, no heat cutoff and no chime. The chime and heat cutoff are laptop
+# features (a lid, a bag to cook in), so they're gated on has_battery to keep
+# desktops watcher-free.
 start_watcher() {
   local deadline="$1"
   local batt_min="${EFFECTIVE_BATT_MIN:-$BATTERY_MIN}"
   local snd; snd=$(load_sound)
   local bat=0; has_battery && bat=1
   [ "$bat" = 1 ] || snd=off
+  local heat="$bat"
   local need=0
   [ "$deadline" != 0 ] && need=1
+  [ "$heat" = 1 ] && need=1
   [ "$batt_min" != 0 ] && [ "$bat" = 1 ] && need=1
   [ "$snd" != off ] && need=1
   [ "$need" = 0 ] && return 0
-  sudo bash -c "nohup '$SELF' __watch $deadline $batt_min '$snd' >/dev/null 2>&1 & echo \"\$! $deadline\" > '$PIDFILE'"
+  sudo bash -c "nohup '$SELF' __watch $deadline $batt_min '$snd' $heat >/dev/null 2>&1 & echo \"\$! $deadline\" > '$PIDFILE'"
 }
 
 # Guard against unattended lid-closed runs longer than an hour.
@@ -354,9 +417,35 @@ set_on() {
   activation_note
 }
 
+# True when the root watcher recorded in PIDFILE is still running. Checks the
+# command line too, so a recycled PID can't pass for it.
+watcher_alive() {
+  [ -f "$PIDFILE" ] || return 1
+  local pid args; pid=$(awk '{print $1}' "$PIDFILE" 2>/dev/null) || return 1
+  [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+  args=$(ps -p "$pid" -o args= 2>/dev/null) || return 1
+  [[ "$args" == *__watch* ]]
+}
+
+# Ask the running root watcher to restore sleep, so no password is needed.
+# Returns non-zero if it hasn't done so within OFF_WAIT seconds.
+request_off() {
+  watcher_alive || return 1
+  : > "$OFFREQ" 2>/dev/null || return 1
+  local i
+  for (( i = 0; i < OFF_WAIT * 2; i++ )); do
+    if [ "$(state)" = 0 ] && ! watcher_alive; then return 0; fi
+    sleep 0.5
+  done
+  rm -f "$OFFREQ" 2>/dev/null || true
+  return 1
+}
+
 set_off() {
-  cancel_timer
-  sudo pmset -a disablesleep 0
+  if ! request_off; then
+    cancel_timer
+    sudo pmset -a disablesleep 0
+  fi
   owl "$GRN" "Normal Sleep" "" "-,o"
 }
 
@@ -384,8 +473,21 @@ show_status() {
     fi
     owl "$RED" "No Sleep ON" "Until manually turned off."
   else
-    owl "$GRN" "Normal Sleep" "" "-,o"
+    owl "$GRN" "Normal Sleep" "$(last_off_note)" "-,o"
   fi
+}
+
+# Why the watcher last restored sleep, e.g. "Restored at 14:05: Mac ran hot."
+# Empty when sleep was turned back on by hand or by a timer.
+last_off_note() {
+  [ -f "$REASONFILE" ] || return 0
+  local why at
+  read -r why at < "$REASONFILE" || return 0
+  [[ "$at" =~ ^[0-9]+$ ]] || return 0
+  case "$why" in
+    heat)    printf 'Restored at %s: Mac ran hot.' "$(date -r "$at" +%H:%M)" ;;
+    battery) printf 'Restored at %s: battery below %d%%.' "$(date -r "$at" +%H:%M)" "$BATTERY_MIN" ;;
+  esac
 }
 
 # ---------- clean mode ----------
@@ -613,7 +715,7 @@ do_clean() {
 
 # Internal: root background watcher, re-executed by start_watcher.
 if [ "${1:-}" = "__watch" ]; then
-  run_watch "${2:-0}" "${3:-$BATTERY_MIN}" "${4:-off}"
+  run_watch "${2:-0}" "${3:-$BATTERY_MIN}" "${4:-off}" "${5:-0}"
   exit 0
 fi
 
@@ -680,6 +782,7 @@ else
   esac
 fi
 [ "$WILL_ENABLE" = 1 ] && battery_guard
+[ "$WILL_ENABLE" = 1 ] && heat_guard
 
 # Confirm long lid-closed runs before quitting apps or flipping any setting.
 [ -n "$DUR" ] && confirm_long_duration "$DUR"

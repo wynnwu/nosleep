@@ -1,4 +1,4 @@
-.TH NOSLEEP 1 "November 2026" "nosleep 1.4.0" "User Commands"
+.TH NOSLEEP 1 "December 2026" "nosleep 1.5.0" "User Commands"
 .SH NAME
 nosleep \- keep a Mac awake with the lid closed, with an optional auto-off timer
 .SH SYNOPSIS
@@ -24,7 +24,10 @@ red for indefinitely on, yellow for on-with-timer, green for normal sleep.
 Disable sleep until manually turned off.
 .TP
 .B off
-Restore normal sleep behavior. Cancels any pending timer.
+Restore normal sleep behavior. Cancels any pending timer. When the
+background watcher is running (see HOW IT WORKS), it is asked to restore
+sleep itself, so no password is needed; otherwise this falls back to
+.BR sudo .
 .TP
 .BR N s " | " N m " | " N h
 Disable sleep for N seconds, minutes, or hours, then restore it
@@ -104,6 +107,20 @@ cutoff or when a timer's deadline passes, whichever comes first. On
 desktops without a battery the cutoff never applies. Passing
 .B insist
 overrides the cutoff for a single session.
+.SH HEAT CUTOFF
+On a laptop, sleep is also restored automatically when macOS reports that
+the Mac is running hot: its thermal pressure level (read with
+.BR "notifyutil -g com.apple.system.thermalpressurelevel" ;
+0 nominal, 1 moderate, 2 heavy, 3 trapping, 4 sleeping) stays at heavy for
+a minute, or rises above heavy at any point. Routine heavy load does not
+reach heavy pressure. A level that cannot be read is treated as unknown,
+never as hot. Enabling no-sleep on a laptop that is already at heavy
+pressure is refused. Unlike the battery cutoff,
+.B insist
+does not override the heat cutoff. Desktops are unaffected. After a heat or
+battery cutoff,
+.B nosleep status
+shows when sleep was restored and why.
 .SH LID-CLOSE CHIME
 On a laptop, while no-sleep is on, closing the lid plays a short system
 sound twice \(em a double chime, harder to miss \(em as audible
@@ -138,16 +155,22 @@ State changes call
 .BR "sudo pmset -a disablesleep" ,
 so you are prompted for your password (subject to normal sudo credential
 caching). Whenever sleep is disabled, a detached root process is launched
-to watch the deadline (if any) and the battery charge; when either
-condition is met it runs
+to watch the deadline (if any), the battery charge and the thermal pressure
+level; when any condition is met it runs
 .BR "pmset -a disablesleep 0" .
 Because that process is already root, it needs no later authentication and
-survives the terminal closing.
+survives the terminal closing. It also checks every two seconds for
+.IR /tmp/nosleep-off-request ,
+which an unprivileged
+.B nosleep off
+creates; it then restores sleep and exits. That request can only ever
+restore sleep, so it needs no protection.
 .SH WARNINGS
 While enabled, the Mac stays fully awake with the lid closed
 .B even on battery.
 Do not put it in a bag; it will run hot. The 15% battery cutoff limits
-how flat it can drain but does not stop it running hot in the meantime.
+how flat it can drain, and the heat cutoff restores sleep once macOS reports
+heavy thermal pressure, but the Mac can still get hot before that.
 .B nosleep insist
 disables even that cutoff, so use it only while attended or on AC power.
 .PP
@@ -160,6 +183,18 @@ reboot mid-timer, sleep stays disabled until you run
 .TP
 .I /tmp/nosleep-timer.pid
 PID and deadline (epoch seconds) of the pending auto-off timer.
+.TP
+.I /tmp/nosleep-off-request
+Created by
+.B nosleep off
+to ask the running watcher to restore sleep without a password.
+.TP
+.I /tmp/nosleep-last-off
+Why the watcher last restored sleep
+.RB ( heat " or " battery )
+and when; read by
+.BR "nosleep status" ,
+cleared by the next on or off.
 .TP
 .I ~/.config/nosleep/whitelist
 Apps that survive a clean, one name per line
